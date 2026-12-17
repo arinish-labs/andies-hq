@@ -1,8 +1,10 @@
 import {
   areas, statuses, bangkokClock, isOverdue, offset, saveTask, setStatus, selectTasks, samples,
   importBackup, exportBackup, removeProject, clearSamples
-} from './model.mjs?v=1.2';
-import { cleanDescription, descriptionHtml, mountDescription } from './description.mjs?v=1.2';
+} from './model.mjs?v=1.3';
+import { cleanDescription, descriptionHtml, mountDescription } from './description.mjs?v=1.3';
+
+import { configured, startCloudSync } from './cloud-sync.mjs?v=1.3';
 
 const icons = {
   Today: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>',
@@ -26,7 +28,10 @@ const escape = value => String(value).replace(/[&<>"']/g, char => ({
 })[char]);
 const $ = selector => document.querySelector(selector);
 const storageKey = 'andie-flow-v1';
-const draftKey = id => `${storageKey}-draft-${id ? 'task-' + id : 'new'}`;
+let account = '';
+let cloud;
+let syncStatus = {};
+const draftKey = id => `${storageKey}${account ? '-cloud-' + account : ''}-draft-${id ? 'task-' + id : 'new'}`;
 
 function readBackup(json) {
   const snapshot = importBackup(json);
@@ -64,9 +69,10 @@ function announce(message) {
 
 function save(next) {
   try {
-    localStorage.setItem(storageKey, exportBackup(next));
-  } catch {
-    announce('Could not save on this device. Your previous data is unchanged.');
+    if (account) cloud.save(next);
+    else localStorage.setItem(storageKey, exportBackup(next));
+  } catch (error) {
+    announce(account ? error.message : 'Could not save on this device. Your previous data is unchanged.');
     return false;
   }
   state = next;
@@ -183,14 +189,65 @@ function areaProjects(area) {
       '<p class="form-hint">No projects yet. Tasks can live directly in this area.</p>'}</div>`;
 }
 
+function syncPanel() {
+  const { email, signedIn, ready, pending, busy, offline, error } = syncStatus;
+  const status = !configured ? 'Local workspace. Firebase setup is required for cloud sync.' :
+    !signedIn ? 'Local workspace. Sign in to open your cloud workspace.' :
+    !ready ? 'Local workspace. Waiting for your cloud workspace.' :
+    offline ? `Offline. ${pending ? 'Changes saved on this device and waiting to sync.' : 'Showing your cached cloud workspace.'}` :
+    busy ? 'Syncing…' : pending ? 'Changes saved on this device and waiting to sync.' : 'Synced.';
+  const recovery = account ? cloud?.recovery() ?? [] : [];
+  return `<section class="settings" id="sync-panel"><h2>Cloud sync</h2>
+    ${email ? `<p>${escape(email)}</p>` : ''}
+    <p role="status">${status}</p>
+    ${error ? `<p role="alert">${escape(error)}</p>` : ''}
+    <div class="button-row">
+      ${signedIn ? '<button class="secondary" data-action="sign-out" type="button">Sign out</button>' :
+        configured ? `<button class="secondary" data-action="sign-in" type="button" ${cloud ? '' : 'disabled'}>Sign in with Google</button>` : ''}
+      ${ready ? `<button class="secondary" data-action="migrate" type="button" ${pending || busy || offline ? 'disabled' : ''}>Preview local copy</button>` : ''}
+      ${error || (pending && !busy && !offline) ? '<button class="secondary" data-action="sync-retry" type="button">Retry sync</button>' : ''}
+      ${error && pending ? '<button class="secondary" data-action="recover-cloud" type="button">Use cloud copy</button>' : ''}
+      ${recovery.length ? '<button class="secondary" data-action="export-recovery" type="button">Export recovery copies</button>' : ''}
+    </div></section>`;
+}
+
+function copyPreview(source) {
+  const preview = cloud.preview(source);
+  if (!preview.tasks && !preview.projects) {
+    announce(`Nothing to copy. ${preview.skipped} existing, deleted, or incompatible records skipped.`);
+    return;
+  }
+  confirmAction('Copy records to cloud?',
+    `Add ${preview.tasks} tasks and ${preview.projects} projects. Skip ${preview.skipped} existing, deleted, or incompatible records. The source copy stays available.`,
+    'Copy to cloud', () => runCloudAction(async () => {
+      await preview.confirm();
+      announce('Copy complete.');
+    }));
+}
+
+async function runCloudAction(action) {
+  try { await action(); }
+  catch (error) {
+    syncStatus = { ...syncStatus, error: error.message };
+    refreshSyncPanel();
+    announce(error.message);
+  }
+}
+
+function refreshSyncPanel() {
+  const panel = $('#sync-panel');
+  if (panel) panel.outerHTML = syncPanel();
+}
+
 function backupView() {
   const cleared = clearSamples(state);
   const hasSamples = cleared.tasks.length !== state.tasks.length || cleared.projects.length !== state.projects.length;
   return `<div class="page-heading"><h1>Data & backups</h1><p>Keep a copy of your tasks and projects.</p></div>
-    <section class="settings"><h2>Backups</h2><p>Export a JSON file to save in Files. Importing a backup replaces the tasks and projects on this device.</p>
+    <section class="settings"><h2>Backups</h2><p>Export a JSON file to save in Files. ${account ? 'Importing adds missing records after a preview.' : 'Importing a backup replaces the tasks and projects in the local workspace.'}</p>
       <div class="button-row"><button class="secondary" type="button" data-action="export">Export JSON</button><button class="secondary" type="button" data-action="import">Import JSON</button></div>
       <input id="backup-file" type="file" accept=".json,application/json" hidden>
     </section>
+    ${syncPanel()}
     <section class="settings"><h2>Sample data</h2><p>Remove the example tasks and any unused example projects.</p>
       <button class="secondary" type="button" data-action="clear" ${hasSamples ? '' : 'disabled'}>Clear sample data</button>
     </section>`;
@@ -217,7 +274,7 @@ function render() {
   if (view === 'Today') main.innerHTML = todayView(tasks);
   else if (view === 'More') {
     main.innerHTML = `<div class="page-heading"><h1>More</h1></div>${navGroup('SMART VIEWS', [navButton('Waiting'), navButton('Completed')])}
-      ${navGroup('DATA', [navButton('Backup').replace('>Backup<', '>Data & backups<')])}`;
+      ${navGroup('DATA', [navButton('Backup').replace('>Backup<', '>Data & backups<')])}${syncPanel()}`;
   } else if (view === 'Backup') main.innerHTML = backupView();
   else if (view === 'Search') {
     main.innerHTML = `<div class="page-heading"><h1>Search</h1><p>Find open and completed tasks.</p></div>
@@ -385,11 +442,11 @@ function finish(next, message) {
   return true;
 }
 
-function exportFile() {
-  const url = URL.createObjectURL(new Blob([exportBackup(state)], { type: 'application/json' }));
+function exportFile(snapshot = state, suffix = '') {
+  const url = URL.createObjectURL(new Blob([exportBackup(snapshot)], { type: 'application/json' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = `andies-hq-${clock.day}.json`;
+  link.download = `andies-hq-${clock.day}${suffix}.json`;
   document.body.append(link);
   link.click();
   link.remove();
@@ -434,6 +491,25 @@ document.addEventListener('click', event => {
   else if (action === 'edit-project') {
     const project = projectFor(view.slice(8));
     editProject(project.area, project);
+  } else if (action === 'sign-in') void runCloudAction(() => cloud.signIn());
+  else if (action === 'sign-out') {
+    const signOut = () => void runCloudAction(() => cloud.signOut());
+    if (syncStatus.pending || syncStatus.busy) {
+      confirmAction('Sign out with sync pending?', 'Pending edits stay in this browser. Sign back in with the same account to resume.', 'Sign out', signOut);
+    } else signOut();
+  } else if (action === 'sync-retry') cloud ? cloud.retry() : location.reload();
+  else if (action === 'migrate') void runCloudAction(() => {
+    const local = localStorage.getItem(storageKey);
+    if (local === null) throw new Error('There is no local workspace to copy.');
+    copyPreview(readBackup(local));
+  });
+  else if (action === 'recover-cloud') {
+    confirmAction('Use the cloud copy?', 'Your pending workspace will be kept as a recovery backup on this device.', 'Use cloud copy',
+      () => runCloudAction(() => cloud.useCloudCopy()));
+  } else if (action === 'export-recovery') {
+    const recovery = cloud.recovery();
+    confirmAction('Export a recovery copy?', `Download the most recent of ${recovery.length} saved recovery copies.`, 'Download JSON',
+      () => exportFile(recovery.at(-1).state, '-recovery'));
   } else if (action === 'export') exportFile();
   else if (action === 'import') $('#backup-file').click();
   else if (action === 'clear') {
@@ -503,6 +579,7 @@ document.addEventListener('change', async event => {
     field.value = '';
     try {
       const next = readBackup(await file.text());
+      if (account) { copyPreview(next); return; }
       confirmAction('Restore this backup?', 'This replaces your current tasks and projects with the contents of the selected backup.', 'Replace data', () =>
         finish(next, 'Backup restored.'));
     } catch (error) {
@@ -534,7 +611,7 @@ function refreshClock() {
 document.addEventListener('visibilitychange', refreshClock);
 setInterval(refreshClock, 1000);
 window.addEventListener('storage', event => {
-  if (event.key !== storageKey || event.newValue === null) return;
+  if (account || event.key !== storageKey || event.newValue === null) return;
   try {
     state = readBackup(event.newValue);
     loadError = '';
@@ -554,3 +631,41 @@ if (state) {
   if (needsSave) save(state);
 }
 render();
+
+if (configured) {
+  startCloudSync({
+    storageKey, readBackup,
+    showStatus(status) {
+      syncStatus = status;
+      refreshSyncPanel();
+    },
+    showWorkspace(snapshot, uid) {
+      const changedAccount = account !== uid;
+      if (!snapshot && !changedAccount) return;
+      if (changedAccount) {
+        editor.close();
+        confirmDialog.close();
+      }
+      account = uid;
+      try {
+        const local = snapshot ? null : localStorage.getItem(storageKey);
+        state = snapshot ?? (local === null ? samples() : readBackup(local));
+        loadError = '';
+        view = readView();
+        if (view === 'Search' && !changedAccount) {
+          $('#search-results').innerHTML = taskList(selectTasks(state, view, clock.day, query));
+        } else render();
+      } catch (error) {
+        state = undefined;
+        loadError = 'Could not open the device-local workspace.';
+        render();
+      }
+    }
+  }).then(connection => {
+    cloud = connection;
+    refreshSyncPanel();
+  }).catch(error => {
+    syncStatus.error = error.message;
+    refreshSyncPanel();
+  });
+}
